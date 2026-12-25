@@ -1,0 +1,104 @@
+name: Синхронизация зеркала sfpp.ru
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/sync-sfpp-ru.yml"
+
+permissions:
+  contents: write
+  pages: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Собрать зеркало из sfpp-public-pages
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch main https://github.com/olegluda675-max/sfpp-public-pages.git /tmp/src
+          python3 - <<'PY'
+          import os, shutil, subprocess
+          from pathlib import Path
+
+          src = Path("/tmp/src")
+          dst = Path(".")
+          files = subprocess.check_output(["git", "-C", str(src), "ls-files", "-z"]).decode().split("\0")
+          files = [f for f in files if f]
+          keep = set(files)
+          for root, dirs, names in os.walk(dst):
+              if ".git" in dirs:
+                  dirs.remove(".git")
+              if ".github" in dirs and Path(root) == dst:
+                  dirs.remove(".github")
+              for name in names:
+                  rel = str((Path(root) / name).relative_to(dst))
+                  if rel not in keep:
+                      (Path(root) / name).unlink()
+                      print("removed", rel)
+
+          olds = ["https://xn--o1aaem.com", "https://сфпп.com", "http://xn--o1aaem.com", "http://сфпп.com"]
+          text_ext = {".html", ".htm", ".xml", ".json", ".txt", ".js", ".css", ".svg", ".webmanifest"}
+          for rel in files:
+              s = src / rel
+              d = dst / rel
+              d.parent.mkdir(parents=True, exist_ok=True)
+              if rel == "CNAME":
+                  d.write_text("sfpp.ru", encoding="utf-8")
+                  continue
+              if s.suffix.lower() in text_ext:
+                  text = s.read_bytes().decode("utf-8")
+                  for old in olds:
+                      text = text.replace(old, "https://sfpp.ru")
+                  d.write_bytes(text.encode("utf-8"))
+              else:
+                  shutil.copy2(s, d)
+          print("files", len(files))
+          PY
+          test "$(cat CNAME)" = "sfpp.ru"
+          grep -q "Sitemap: https://sfpp.ru/sitemap.xml" robots.txt
+          if grep -R --exclude-dir=.git --exclude-dir=.github -n "https://xn--o1aaem.com" . ; then
+            echo "old domain remains"
+            exit 1
+          fi
+
+      - name: Сохранить зеркало
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no changes"
+          else
+            git commit -m "Синхронизация сайта Ассоциации для домена sfpp.ru"
+            git push origin HEAD:main
+          fi
+
+      - name: Включить GitHub Pages и домен sfpp.ru
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/pages" >/tmp/pages.json 2>/tmp/pages.err; then
+            echo "pages already enabled"
+            cat /tmp/pages.json
+          else
+            echo "pages not enabled yet"
+            cat /tmp/pages.err || true
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/pages" \
+              -f "source[branch]=main" -f "source[path]=/" \
+              -f "build_type=legacy" || true
+          fi
+          gh api --method PUT "repos/${GITHUB_REPOSITORY}/pages" \
+            -f "cname=sfpp.ru" \
+            -F "source[branch]=main" -F "source[path]=/" \
+            -f "build_type=legacy" || true
+          echo "--- pages ---"
+          gh api "repos/${GITHUB_REPOSITORY}/pages" || true
